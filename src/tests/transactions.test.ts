@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { z } from 'zod';
 import { type FireflyClient, FireflyError } from '../client.js';
 import {
+  BULK_UPDATE_CONCURRENCY,
   bulkUpdateTransactions,
   createSplitTransaction,
   createTransaction,
@@ -686,6 +687,91 @@ describe('bulkUpdateTransactions', () => {
     expect(result.updated).toEqual([{ id: '2', splits: ['12'] }]);
     expect(result.failed).toEqual([{ id: '1', error: expect.stringMatching(/^Validation failed: budget_id\W+bad$/) }]);
   });
+
+  /** Six single-split matches; each group read resolves on a later tick so updates overlap. */
+  function sixMatchClient() {
+    const ids = ['1', '2', '3', '4', '5', '6'];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const client = {
+      get: vi.fn(async (path: string) => {
+        if (path === '/search/transactions')
+          return searchPage(
+            ids.map((id) => [id, [`1${id}`]]),
+            1,
+            1,
+          );
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        const id = path.split('/').pop()!;
+        // Later groups answer sooner, so completion order differs from search order.
+        await new Promise((resolve) => setTimeout(resolve, (7 - Number(id)) * 2));
+        return groupFixture(id, [[`1${id}`, 'x', '1']], null);
+      }),
+      put: vi.fn(async (path: string) => {
+        inFlight--;
+        if (path === '/transactions/3') throw new Error('boom');
+        return writeSingleFixture;
+      }),
+    } as unknown as FireflyClient;
+    return { client, ids, maxInFlight: () => maxInFlight };
+  }
+
+  it(`updates at most ${BULK_UPDATE_CONCURRENCY} groups at once and keeps the search order in the result`, async () => {
+    const { client, maxInFlight } = sixMatchClient();
+    const result = await bulkUpdateTransactions(client, { query: 'x', notes: 'n' });
+    expect(maxInFlight()).toBe(BULK_UPDATE_CONCURRENCY);
+    expect(result.matched).toBe(6);
+    expect(result.updated.map((u) => u.id)).toEqual(['1', '2', '4', '5', '6']);
+    expect(result.failed).toEqual([{ id: '3', error: expect.stringContaining('boom') }]);
+  });
+
+  it('reports progress from 0 to the match count, once per group', async () => {
+    const { client } = sixMatchClient();
+    const reportProgress = vi.fn(async () => {});
+    await bulkUpdateTransactions(client, { query: 'x', notes: 'n' }, reportProgress);
+    expect(reportProgress.mock.calls).toEqual([0, 1, 2, 3, 4, 5, 6].map((n) => [n, 6]));
+  });
+
+  it('sends notifications/progress through the handler when the request carries a progressToken', async () => {
+    const { client } = sixMatchClient();
+    const { server, handlers } = createMockServer();
+    registerTransactionTools(server, client);
+    const sendNotification = vi.fn(async () => {});
+    const result = await handlers.get('bulk_update_transactions')!(
+      { query: 'x', notes: 'n' },
+      { _meta: { progressToken: 'tok' }, sendNotification },
+    );
+    expect(result).not.toMatchObject({ isError: true });
+    expect(sendNotification).toHaveBeenCalledTimes(7);
+    expect(sendNotification).toHaveBeenLastCalledWith({
+      method: 'notifications/progress',
+      params: { progressToken: 'tok', progress: 6, total: 6 },
+    });
+  });
+
+  it('sends no progress without a progressToken, and a failed notification does not fail the call', async () => {
+    const { client } = sixMatchClient();
+    const { server, handlers } = createMockServer();
+    registerTransactionTools(server, client);
+    const handler = handlers.get('bulk_update_transactions')!;
+    const silent = vi.fn(async () => {});
+    await handler({ query: 'x', notes: 'n' }, { sendNotification: silent });
+    expect(silent).not.toHaveBeenCalled();
+
+    const broken = vi.fn(async () => {
+      throw new Error('client gone');
+    });
+    const result = (await handler(
+      { query: 'x', notes: 'n' },
+      { _meta: { progressToken: 1 }, sendNotification: broken },
+    )) as {
+      content: Array<{ text: string }>;
+      isError?: boolean;
+    };
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0].text).updated).toHaveLength(5);
+  });
 });
 
 describe('handler smoke — transactions', () => {
@@ -757,5 +843,87 @@ describe('foreign currency guidance', () => {
       expect(schema.foreign_amount.description).toContain('does not convert');
       expect(schema.foreign_currency_code.description).toContain("destination account's `currency_code`");
     }
+  });
+});
+
+describe('bill links', () => {
+  it('createTransaction sends bill_id or bill_name on the split', async () => {
+    mockClient.post = vi.fn().mockResolvedValueOnce(writeSingleFixture);
+    await createTransaction(mockClient, {
+      type: 'withdrawal',
+      date: '2026-03-01',
+      amount: '900.00',
+      description: 'Car insurance',
+      source_id: '1',
+      bill_id: '4',
+    });
+    expect(vi.mocked(mockClient.post).mock.calls[0][1]).toMatchObject({ transactions: [{ bill_id: '4' }] });
+
+    mockClient.post = vi.fn().mockResolvedValueOnce(writeSingleFixture);
+    await createTransaction(mockClient, {
+      type: 'withdrawal',
+      date: '2026-03-01',
+      amount: '900.00',
+      description: 'Car insurance',
+      source_id: '1',
+      bill_name: 'Car insurance',
+    });
+    const split = (vi.mocked(mockClient.post).mock.calls[0][1] as { transactions: Record<string, unknown>[] })
+      .transactions[0];
+    expect(split.bill_name).toBe('Car insurance');
+    expect(split).not.toHaveProperty('bill_id');
+  });
+
+  it('updateTransaction links only the chosen split to the bill', async () => {
+    mockClient.get = vi.fn().mockResolvedValueOnce(
+      groupFixture(
+        '7',
+        [
+          ['20', 'split A', '10.00'],
+          ['21', 'split B', '20.00'],
+        ],
+        'Shop',
+      ),
+    );
+    mockClient.put = vi.fn().mockResolvedValueOnce(writeSingleFixture);
+    await updateTransaction(mockClient, '7', { transaction_journal_id: '21', bill_id: '4' });
+    expect(mockClient.put).toHaveBeenCalledWith('/transactions/7', {
+      apply_rules: true,
+      fire_webhooks: true,
+      group_title: 'Shop',
+      transactions: [{ transaction_journal_id: '20' }, { transaction_journal_id: '21', bill_id: '4' }],
+    });
+  });
+
+  it('createSplitTransaction keeps bill_id per split', async () => {
+    mockClient.post = vi.fn().mockResolvedValueOnce(writeSingleFixture);
+    await createSplitTransaction(mockClient, {
+      type: 'withdrawal',
+      date: '2026-03-01',
+      source_id: '1',
+      group_title: 'Insurance',
+      splits: [
+        { amount: '900.00', description: 'Car insurance', bill_id: '4' },
+        { amount: '15.00', description: 'Admin fee' },
+      ],
+    });
+    const { transactions } = vi.mocked(mockClient.post).mock.calls[0][1] as { transactions: Record<string, unknown>[] };
+    expect(transactions[0].bill_id).toBe('4');
+    expect(transactions[1]).not.toHaveProperty('bill_id');
+  });
+
+  it('exposes bill_id and bill_name on every transaction write tool that takes a split', () => {
+    const { server, toolConfigs } = createMockServer();
+    registerTransactionTools(server, {} as FireflyClient);
+    for (const tool of ['create_transaction', 'update_transaction']) {
+      expect(toolConfigs.get(tool)!.inputSchema).toHaveProperty('bill_id');
+      expect(toolConfigs.get(tool)!.inputSchema).toHaveProperty('bill_name');
+    }
+    const splits = toolConfigs.get('create_split_transaction')!.inputSchema.splits as z.ZodArray<
+      z.ZodObject<z.ZodRawShape>
+    >;
+    const splitItem = splits.element.shape;
+    expect(splitItem).toHaveProperty('bill_id');
+    expect(splitItem).toHaveProperty('bill_name');
   });
 });

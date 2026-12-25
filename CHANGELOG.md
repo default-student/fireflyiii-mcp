@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-23
+
+### Fixed
+
+- `bulk_update_transactions` no longer runs past common client timeouts on large matches. It updated one transaction group at a time and sent nothing until the end, so at about 1 s per transaction a call with a few hundred matches hit a 5-minute client timeout while the server went on writing, and the caller lost the list of updated and failed IDs. It now updates 4 groups at a time and sends `notifications/progress` after each one when the request carries a `progressToken`; the result keeps the search order ([#193](https://github.com/daften/fireflyiii-mcp/issues/193)).
+
+## [1.1.1] - 2026-12-23
+
+### Security
+
+- chore(deps): Bump hono from 4.13.24 to 4.13.28 in the security-fixes group across 1 directory (automated security release)
+
+## [1.1.0] - 2026-12-11
+
+Bills can skip periods and transactions can be linked to a bill ([#185](https://github.com/daften/fireflyiii-mcp/issues/185)). Also ships dependency security fixes for `hono`, `@hono/node-server`, `express-rate-limit` and `cross-spawn`.
+
+### Added
+
+- `create_bill` and `update_bill` take `skip`, the number of periods to skip between payments, so a bill paid every second year is `repeat_freq: yearly` with `skip: 1` instead of a yearly bill that expects a payment that never comes ([#185](https://github.com/daften/fireflyiii-mcp/issues/185)).
+- `create_transaction`, `update_transaction` and each split of `create_split_transaction` take `bill_id` or `bill_name`, so a payment the bill's rules did not match can be linked to its bill and the bill shows as paid. On `update_transaction` it follows the per-split rule (`transaction_journal_id` for split transactions) ([#185](https://github.com/daften/fireflyiii-mcp/issues/185)).
+
+### Fixed
+
+- The nightly integration tests pass again on Firefly III 6.7.12. That release made `php artisan correction:create-group-memberships` a no-op, so `scripts/ci-create-token.sh` left the CI user without a user group and every API call returned a 500. The script now creates the membership through Firefly's own `HandlesUserRegistrationTrait`, fails if the user still has no group, and prints the bootstrap output when it fails. The piggy bank update integration test runs on SQLite again, since 6.7.12 fixes the `bcsub()` 500 it was skipped for ([firefly-iii#13063](https://github.com/firefly-iii/firefly-iii/issues/13063)).
+
+### Security
+
+- Bumped transitive `cross-spawn` 7.0.6 to 7.1.2 ([GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m); critical): cross-spawn: Command injection on Windows when spawning batch files. Lockfile only (automated audit fix).
+- Bumped transitive `hono` 4.13.18 to 4.13.24 ([GHSA-656w-x92q-369m](https://github.com/advisories/GHSA-656w-x92q-369m), [GHSA-586x-c76g-h528](https://github.com/advisories/GHSA-586x-c76g-h528), [GHSA-mhwf-w6q6-q58w](https://github.com/advisories/GHSA-mhwf-w6q6-q58w)) and `@hono/node-server` 2.1.8 to 2.1.11 ([GHSA-8wcc-wqxr-28qp](https://github.com/advisories/GHSA-8wcc-wqxr-28qp), [GHSA-qhm2-7mpr-ghjp](https://github.com/advisories/GHSA-qhm2-7mpr-ghjp)). Lockfile only.
+- Bumped transitive `express-rate-limit` 8.5.2 to 8.7.6 ([GHSA-cppf-2hm6-mrvm](https://github.com/advisories/GHSA-cppf-2hm6-mrvm), CVE-2026-126204). Lockfile only.
+- Bumped dev-only `vite` 8.3.4 to 8.4.2 (AIKIDO-2026-137384; used by vitest and vitepress, not shipped). Lockfile only.
+
+## [1.0.1] - 2026-11-13
+
+Stable 1.0.1, so `latest` moves from 1.0.0 to 1.0.1. It graduates 1.0.1-beta.1 (see its **Security** entries below) and adds two dependency fixes. No tool behaviour changes.
+
+### Security
+
+- Bumped `@hono/node-server` from 2.1.5 to 2.1.8 in the lockfile. 2.1.6 rejects a raw backslash in the request path, which the URL parser had turned into `/` and so let a request slip past path-based rules at a reverse proxy ([GHSA-jpvv-r467-5p4w](https://github.com/advisories/GHSA-jpvv-r467-5p4w), CVE-2026-126210); the 2.1.6 and 2.1.7 releases also fix WebSocket upgrade and `serveStatic` advisories this server does not use.
+- Bumped `hono` from 4.13.13 to 4.13.18 in the lockfile, fixing five advisories Dependabot raised alerts for but opened no PR: `mount()` forwarding a path that skips middleware scoped inside the mount prefix ([GHSA-4m76-xfj5-7975](https://github.com/advisories/GHSA-4m76-xfj5-7975)), RegExpRouter skipping wildcard middleware for some route sets ([GHSA-h7mg-cq63-vhpq](https://github.com/advisories/GHSA-h7mg-cq63-vhpq)), `validator('form')` skipping validation for some multipart requests ([GHSA-4h7h-rv7c-7m2v](https://github.com/advisories/GHSA-4h7h-rv7c-7m2v)), `csrf()` not checking `text/ping` requests ([GHSA-46wx-v44x-9hh2](https://github.com/advisories/GHSA-46wx-v44x-9hh2)) and HTML injection through the `css` helper ([GHSA-3gg2-335m-rxc6](https://github.com/advisories/GHSA-3gg2-335m-rxc6)).
+
+## [1.0.1-beta.1] - 2026-11-12
+
+Prerelease of 1.0.1 with security hardening only, published to the `next` channel: install it with `npm install @daften/fireflyiii-mcp@next` or `docker pull ghcr.io/daften/fireflyiii-mcp:next`, or pin `1.0.1-beta.1`. `latest` stays on 1.0.0. No tool behaviour changes.
+
+### Security
+
+- Bumped `jose` from 6.2.3 to 6.2.17 in the lockfile (AIKIDO-2026-584205; it comes in through `@modelcontextprotocol/sdk`).
+- `scripts/audit-remediate.mjs` and `scripts/changelog-fold-headings.mjs` now refuse any path argument that resolves outside the working directory or the temp directories (`$RUNNER_TEMP`, the OS temp dir), instead of reading or writing whatever they are given.
+- Every `actions/checkout` step now sets `persist-credentials` explicitly: `false` everywhere except the two jobs that push (`auto-release.yml`'s release commit and tag, and `publish.yml`'s `nightly` tag), so jobs that only build, test or scan no longer leave the token in `.git/config`.
+
+## [1.0.0] - 2026-11-08
+
+First stable 1.0 release. It graduates 1.0.0-alpha.1 with no change to the tools, so `latest` moves from 0.5.5 to 1.0.0. If you are upgrading from 0.5.x, read the **Breaking** entries under 1.0.0-alpha.1 below (budget limits, piggy banks, split transactions, command-line arguments and `MCP_READ_ONLY`).
+
+### Changed
+
+- The nightly audit now fixes itself where it can. `audit-remediate.yml` runs after a failed nightly, finds the packages `npm audit` flags at moderate or above on `main` (then `develop`), updates only those lockfile entries with `npm update --package-lock-only`, adds the `### Security` bullets under `[Unreleased]` and opens one PR. It never merges, tags or releases, refuses to touch `package.json`, leaves major bumps and unpatched advisories alone, and fails instead of reporting success when `npm audit` itself fails. The nightly `strict-audit` was red on 22 of the 29 scheduled runs in October because Dependabot often opened no security PR for these advisories. A manual run is a dry run by default.
+- `audit-remediate.yml` writes every outcome to the run's job summary and a notice annotation (nothing to fix, skipped because a fix PR is open, dry run, or the PR it opened with its link), so a quiet run is readable on the run page. It also decides "did the update change anything" from the versions of the audited packages instead of the lockfile text, so formatting-only churn from a different npm version no longer counts as a fix.
+- `backmerge.yml` folds duplicate `### ` headings in `[Unreleased]` (`scripts/changelog-fold-headings.mjs`) before the changelog guard runs. A hotfix on `main` that adds `### Security` met `develop`'s own `### Security` heading, `merge=union` kept both, and the guard rejected the result, so 19 of the last 30 back-merges ended in a PR for a human to move the bullets. Dated sections are never touched.
+
 ## [1.0.0-alpha.1] - 2026-10-29
 
 First prerelease of 1.0. It is published to the `next` channel only, so `latest` stays on 0.5.5 until the stable release: install it with `npm install @daften/fireflyiii-mcp@next` or `docker pull ghcr.io/daften/fireflyiii-mcp:next`, or pin `1.0.0-alpha.1`. It contains **breaking changes** (see Changed and Removed), fixes that stop `update_transaction` from destroying split transactions, and several security fixes.
@@ -305,7 +366,13 @@ First prerelease of 1.0. It is published to the `next` channel only, so `latest`
 - npm publish provenance via GitHub OIDC.
 - GitHub Release auto-created from the tag annotation on each `v*` tag push.
 
-[Unreleased]: https://github.com/daften/fireflyiii-mcp/compare/v1.0.0-alpha.1...HEAD
+[Unreleased]: https://github.com/daften/fireflyiii-mcp/compare/v1.1.2...HEAD
+[1.1.2]: https://github.com/daften/fireflyiii-mcp/compare/v1.1.1...v1.1.2
+[1.1.1]: https://github.com/daften/fireflyiii-mcp/compare/v1.1.0...v1.1.1
+[1.1.0]: https://github.com/daften/fireflyiii-mcp/compare/v1.0.1...v1.1.0
+[1.0.1]: https://github.com/daften/fireflyiii-mcp/compare/v1.0.1-beta.1...v1.0.1
+[1.0.1-beta.1]: https://github.com/daften/fireflyiii-mcp/compare/v1.0.0...v1.0.1-beta.1
+[1.0.0]: https://github.com/daften/fireflyiii-mcp/compare/v1.0.0-alpha.1...v1.0.0
 [1.0.0-alpha.1]: https://github.com/daften/fireflyiii-mcp/compare/v0.5.5...v1.0.0-alpha.1
 [0.5.5]: https://github.com/daften/fireflyiii-mcp/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/daften/fireflyiii-mcp/compare/v0.5.3...v0.5.4
