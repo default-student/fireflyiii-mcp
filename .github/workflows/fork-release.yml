@@ -1,0 +1,248 @@
+name: Sync upstream release and publish fork bundle
+
+# Fork of daften/fireflyiii-mcp with monetary output privacy filtering.
+# Merges the newest stable upstream release tag, never upstream main and never
+# upstream workflow files, then publishes a self-contained server bundle
+# (dist + production node_modules) as a GitHub Release.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '.github/**'
+      - '**.md'
+      - 'docs/**'
+  schedule:
+    # Every other day, staggered with the other forks, not on the full hour.
+    - cron: '41 3 2-30/2 * *'
+  workflow_dispatch:
+
+concurrency:
+  group: fireflyiii-mcp-fork-release
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  UPSTREAM_REPO: daften/fireflyiii-mcp
+  ASSET_PREFIX: fireflyiii-mcp-fork
+
+jobs:
+  sync:
+    # Holds the write token, so it never installs or runs project code.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      build: ${{ steps.resolve.outputs.build }}
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
+      upstream_tag: ${{ steps.resolve.outputs.upstream_tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - name: Check out the triggering source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || 'main' }}
+          fetch-depth: 0
+
+      - name: Integrate the latest stable upstream release
+        id: sync
+        if: github.event_name != 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'merged=false' >> "$GITHUB_OUTPUT"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream '+refs/tags/*:refs/tags/upstream/*'
+          baseline="$(tr -d '\r\n' < .github/upstream-release-tag)"
+          latest_tag="$(git for-each-ref --format='%(refname:strip=3)' refs/tags/upstream \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V \
+            | tail -n 1)"
+          [[ -n "$latest_tag" ]] || { echo 'No stable upstream release tags were found.' >&2; exit 1; }
+          if [[ "$(printf '%s\n%s\n' "$baseline" "$latest_tag" | sort -V | tail -n 1)" == "$baseline" ]]; then
+            echo "Upstream is current at ${baseline}."
+            exit 0
+          fi
+
+          marker="sync-conflict/${latest_tag}"
+          if [[ -n "$(git ls-remote --heads origin "refs/heads/${marker}")" ]]; then
+            echo "::warning::Upstream ${latest_tag} has a known merge conflict (branch ${marker}). Skipping the merge until it is resolved by hand."
+            exit 0
+          fi
+
+          upstream_sha="$(git rev-parse "refs/tags/upstream/${latest_tag}^{commit}")"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            # The fork owns .github/workflows: never take upstream workflow changes.
+            git merge --no-commit --no-ff "$upstream_sha" || true
+            if ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+              echo "::error::git merge of upstream ${latest_tag} failed without starting a merge."
+              exit 1
+            fi
+            git rm -r -q -f --ignore-unmatch -- .github/workflows
+            if git cat-file -e HEAD:.github/workflows 2>/dev/null; then
+              git checkout HEAD -- .github/workflows
+            fi
+            conflicts="$(git diff --name-only --diff-filter=U)"
+            if [[ -n "$conflicts" ]]; then
+              printf 'Conflicting files:\n%s\n' "$conflicts"
+              git merge --abort
+              git push origin "HEAD:refs/heads/${marker}"
+              echo "::error::Upstream ${latest_tag} conflicts with the fork. Resolve by hand: git fetch https://github.com/${UPSTREAM_REPO}.git tag ${latest_tag}; git merge --no-ff ${latest_tag}; keep the fork's .github/workflows and the privacy filter in src/tools/_helpers.ts; set .github/upstream-release-tag to ${latest_tag}; run npm run check; commit and push to main; then delete branch ${marker}. Later runs skip ${latest_tag} while ${marker} exists."
+              exit 1
+            fi
+          fi
+          printf '%s\n' "$latest_tag" > .github/upstream-release-tag
+          git add .github/upstream-release-tag
+          git commit -m "chore: integrate upstream release ${latest_tag}"
+          git push origin HEAD:refs/heads/main
+          echo 'merged=true' >> "$GITHUB_OUTPUT"
+
+      - name: Resolve the release source
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          MERGED: ${{ steps.sync.outputs.merged }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'build=false' >> "$GITHUB_OUTPUT"
+          if [[ "$EVENT_NAME" == 'push' ]]; then
+            branch_sha="$(git ls-remote origin refs/heads/main | awk 'NR == 1 {print $1}')"
+            if [[ -n "$branch_sha" && "$branch_sha" != "$(git rev-parse HEAD)" ]] && git merge-base --is-ancestor HEAD "$branch_sha"; then
+              echo 'main has moved on; the newer push builds instead.'
+              exit 0
+            fi
+          fi
+          if [[ "$EVENT_NAME" == 'schedule' && "$MERGED" != 'true' ]]; then
+            echo 'No new upstream release was merged; nothing to build.'
+            exit 0
+          fi
+
+          source_sha="$(git rev-parse HEAD)"
+          existing="$(SOURCE_SHA="$source_sha" gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            --jq '.[] | select((.body // "") | contains("Fork source commit: `" + env.SOURCE_SHA + "`")) | .tag_name' | head -n 1)"
+          if [[ -n "$existing" ]]; then
+            echo "Release ${existing} already covers ${source_sha}."
+            exit 0
+          fi
+
+          upstream_tag="$(tr -d '\r\n' < .github/upstream-release-tag)"
+          base_version="$(jq -r .version package.json)"
+          version="${base_version}-fork.${GITHUB_RUN_NUMBER}"
+          printf 'build=true\nsource_sha=%s\nupstream_tag=%s\nversion=%s\n' \
+            "$source_sha" "$upstream_tag" "$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    # Runs project code without any write token.
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Pin the resolved source commit
+        env:
+          SOURCE_SHA: ${{ needs.sync.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
+          git checkout --detach "$SOURCE_SHA"
+
+      - name: Set up Node.js 24 (server runtime)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Lint, type-check and test
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run check
+          npm run build
+
+      - name: Assemble the server bundle
+        env:
+          VERSION: ${{ needs.sync.outputs.version }}
+          SOURCE_SHA: ${{ needs.sync.outputs.source_sha }}
+          UPSTREAM_TAG: ${{ needs.sync.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/stage"
+          mkdir -p "$stage"
+          tgz="$(npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP" | tail -n 1)"
+          tar -xzf "$RUNNER_TEMP/$tgz" -C "$stage"
+          cp package-lock.json "$stage/package/"
+          (cd "$stage/package" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
+          jq -n --arg version "$VERSION" --arg source "$SOURCE_SHA" --arg upstream "$UPSTREAM_TAG" \
+            '{version: $version, source_commit: $source, upstream_release: $upstream}' > "$stage/package/fork-release.json"
+
+          # Smoke test: the bundle starts over stdio and lists its tools.
+          tools="$(printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+            | (FIREFLY_URL=http://127.0.0.1:9 FIREFLY_TOKEN=ci timeout 10 node "$stage/package/dist/index.js" || true) \
+            | jq -r 'select(.id == 2) | .result.tools | length')"
+          [[ "${tools:-0}" -gt 0 ]] || { echo 'Bundle smoke test listed no tools.' >&2; exit 1; }
+          echo "Bundle lists ${tools} tools."
+
+          mkdir -p "$RUNNER_TEMP/out"
+          asset="${ASSET_PREFIX}-${VERSION}.tar.gz"
+          tar -czf "$RUNNER_TEMP/out/$asset" -C "$stage" package
+          (cd "$RUNNER_TEMP/out" && sha256sum "$asset" > "$asset.sha256")
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-bundle
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: [sync, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download bundle artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-bundle
+          path: out
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.sync.outputs.version }}
+          SOURCE_SHA: ${{ needs.sync.outputs.source_sha }}
+          UPSTREAM_TAG: ${{ needs.sync.outputs.upstream_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          upstream_body="$(gh api "repos/${UPSTREAM_REPO}/releases/tags/${UPSTREAM_TAG}" --jq '.body // ""' || true)"
+          {
+            printf 'Fireflyiii-mcp with monetary output privacy filtering (default-student fork).\n\n'
+            printf 'Fork source commit: `%s`\n' "$SOURCE_SHA"
+            printf 'Tracked upstream release: `%s`\n\n' "$UPSTREAM_TAG"
+            printf 'Asset: self-contained server bundle (`package/` with `dist/` and production `node_modules`), Node.js 22.12 or later. Verify with the `.sha256` file.\n\n'
+            printf '## Upstream release notes\n\n%s\n' "${upstream_body:-No upstream release notes were published.}"
+          } > release-notes.md
+          gh release create "v${VERSION}" out/* --repo "$GITHUB_REPOSITORY" \
+            --target "$SOURCE_SHA" --title "fireflyiii-mcp ${VERSION} (privacy fork)" \
+            --notes-file release-notes.md
